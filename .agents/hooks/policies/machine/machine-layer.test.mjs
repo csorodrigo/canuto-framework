@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { normalizeClaudeInvocation } from "../../adapters/claude/index.mjs";
@@ -319,4 +321,82 @@ test("runner stays inside the declared evidence timeout budget", async () => {
   });
   assert.equal(result.composition.verdict, "block");
   assert.ok(performance.now() - startedAt < 500);
+});
+
+const CRITICAL = () => ({ ok: true, availableMemoryPercent: 5, loadAverage1m: 17, cpuCount: 8 });
+const SCRIPT_FIXTURES = {
+  "suite.sh": "#!/bin/bash\nset -e\nnpm run test -- tests/a.test.ts > out.log 2>&1\n",
+  "spawn.mjs": "import { spawnSync } from 'node:child_process';\nspawnSync('npx', ['vitest', 'run']);\n",
+  "remote.sh": [
+    "#!/bin/bash",
+    "# npm run test and npx vitest run happen on the remote host",
+    "CMD='npm run build'",
+    "ssh host.example 'npm run test'",
+    "ssh host.example npx vitest run",
+    "ssh host.example bash -s <<'REMOTE'",
+    "npm run typecheck",
+    "REMOTE",
+    "echo \"npx vitest run\"",
+    "rg vitest src",
+    "command -v vitest",
+    "case $1 in vitest) : ;; esac",
+    "",
+  ].join("\n"),
+  "quoted.mjs": "import { execFileSync } from 'node:child_process';\nexecFileSync('git', ['status']);\nconst hint = \"execSync('npm run test')\";\n",
+  "binary.sh": "npm run test\n\0",
+};
+
+function scriptDirectory(t) {
+  const directory = mkdtempSync(join(tmpdir(), "host-pressure-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const [name, body] of Object.entries(SCRIPT_FIXTURES)) {
+    writeFileSync(join(directory, name), body);
+    chmodSync(join(directory, name), 0o755);
+  }
+  return directory;
+}
+
+async function assertVerdict(commands, verdict, cwd) {
+  for (const command of commands) {
+    const payloads = platformPayloads(command);
+    for (const [platform, payload] of Object.entries(payloads)) {
+      if (cwd) payload.cwd = cwd;
+      const result = await runMachinePolicies({ platform, payload, hostEvidenceReader: CRITICAL });
+      assert.equal(result.composition.verdict, verdict, `${platform}: ${command}`);
+    }
+  }
+}
+
+test("critical host pressure blocks heavy work inside a script the command runs", async (t) => {
+  const directory = scriptDirectory(t);
+  await assertVerdict([
+    "bash suite.sh", "sh suite.sh", "source suite.sh", "./suite.sh", `${directory}/suite.sh`, "bash -euo pipefail suite.sh",
+    "nohup timeout 600 bash suite.sh > run.log 2>&1 &", "bash < suite.sh", "bash -lc 'bash suite.sh'", "node spawn.mjs",
+  ], "block", directory);
+  await assertVerdict([`cd ${directory} && bash suite.sh`, `S=${directory}; bash $S/suite.sh`], "block");
+});
+
+test("script text that does not execute locally stays allowed", async (t) => {
+  await assertVerdict([
+    "bash remote.sh", "./remote.sh", "node quoted.mjs", "bash binary.sh", "bash missing.sh", "bash -n suite.sh", "cat suite.sh",
+    "echo bash suite.sh", "ssh host.example ./suite.sh",
+  ], "allow", scriptDirectory(t));
+});
+
+test("vitest in command position counts as heavy work", async () => {
+  await assertVerdict([
+    "vitest", "vitest run tests/a.test.ts", "npx vitest", "npx -y vitest@3 run", "npm exec -- vitest run", "npm -w web exec vitest",
+    "pnpm exec vitest", "pnpm vitest run", "yarn exec vitest", "yarn vitest", "bunx vitest", "./node_modules/.bin/vitest run",
+    "node node_modules/vitest/vitest.mjs run", "MOCK_AI=1 npx vitest run", "cd web && npx vitest run 2>&1 | tail -5",
+    "bash -c 'npx vitest run'",
+  ], "block");
+});
+
+test("mentioning vitest is not running it", async () => {
+  await assertVerdict([
+    "vitest --version", "npx vitest -v", "vitest --help", "rg vitest", "grep -r vitest .", "cat vitest.config.ts", "which vitest",
+    "echo \"npx vitest run\"", "git commit -m \"test: npx vitest\"", "git status # npx vitest", "ssh host.example 'npx vitest run'",
+    "ssh host.example npx vitest", "npm ls vitest", "npm install -D vitest", "pnpm add -D vitest", "yarn why vitest",
+    "python3 - <<'EOF'\nvitest run\nEOF",
+  ], "allow");
 });
